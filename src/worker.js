@@ -6977,6 +6977,16 @@ router.get('/api/dashboard/partner/calendar-bookings', async (request, env) => {
   return dashboardController.getPartnerCalendarBookings(request, env);
 });
 
+// Calendar subscription feed (auto-sync to Google / Apple Calendar).
+router.get('/api/partner/calendar/feed-url', async (request, env) => {
+  const { getCalendarFeedUrl } = await import('./controllers/calendarFeedController.js');
+  return getCalendarFeedUrl(request, env);
+});
+router.get('/api/partner/calendar/:providerId/feed.ics', async (request, env) => {
+  const { getCalendarFeed } = await import('./controllers/calendarFeedController.js');
+  return getCalendarFeed(request, env);
+});
+
 router.get('/api/dashboard/admin/stats', async (request, env) => {
   return dashboardController.getAdminDashboardStats(request, env);
 });
