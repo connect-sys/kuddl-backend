@@ -91,6 +91,7 @@ async function programmeTree(env, centreIds) {
     id: p.id, centre_id: p.centre_id, slug: p.slug, name: p.name, description: p.description, status: p.status,
     age_min: p.age_min, age_max: p.age_max, age_label: ageLabel(p.age_min, p.age_max),
     what_to_bring: p.what_to_bring, format_note: p.format_note,
+    images: parseJson(p.images, []), video: p.video_url || null,
     club: { id: p.club_id, name: p.club_name, slug: p.club_slug, color: p.color, icon: p.icon, category_label: p.category_label, levels: parseJson(p.levels, []) },
     coach: p.coach_id ? { id: p.coach_id, name: p.coach_name, status: p.coach_status } : null,
     batches: batches.filter((b) => b.programme_id === p.id).map((b) => ({
@@ -311,9 +312,11 @@ export const createProgramme = withStaff(async (request, env, staff) => {
   // Centre Directors' new programmes on a live centre wait for City Manager approval.
   const needsApproval = !isApprover(staff) && centre.status === 'live';
   const status = needsApproval ? 'pending' : (centre.status === 'live' ? 'live' : 'pending');
-  await run(env, `INSERT INTO klay_programmes (id, centre_id, club_id, slug, name, description, age_min, age_max, coach_id, what_to_bring, format_note, status, created_by, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, b.centre_id, club.id, slug, name, b.description || club.tagline || null, amin, amax, b.coach_id || null,
-    b.what_to_bring || null, b.format_note || '8 sessions a month · small batch · verified coach · certificate on each level', status, staff.id, t, t);
+  const images = Array.isArray(b.images) ? b.images.filter((u) => typeof u === 'string' && u.trim()).slice(0, 8) : [];
+  const videoUrl = (typeof b.video === 'string' ? b.video : '').trim() || null;
+  await run(env, `INSERT INTO klay_programmes (id, centre_id, club_id, slug, name, description, age_min, age_max, coach_id, what_to_bring, format_note, images, video_url, status, created_by, created_at, updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, b.centre_id, club.id, slug, name, b.description || club.tagline || null, amin, amax, b.coach_id || null,
+    b.what_to_bring || null, b.format_note || '8 sessions a month · small batch · verified coach · certificate on each level', images.length ? JSON.stringify(images) : null, videoUrl, status, staff.id, t, t);
   const bt = b.batch;
   await run(env, 'INSERT INTO klay_batches (id, programme_id, days, start_time, end_time, age_min, age_max, capacity, booked_offline, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
     newId('kbt'), id, JSON.stringify(normDays(bt.days)), bt.start_time, bt.end_time, amin, amax, Number(bt.capacity), Number(bt.booked_offline || 0), 'live', t, t);
@@ -349,6 +352,8 @@ export const updateProgramme = withStaff(async (request, env, staff, id) => {
   const b = await body(request);
   const sets = []; const binds = [];
   for (const f of ['name', 'description', 'what_to_bring', 'format_note']) if (f in b) { sets.push(`${f} = ?`); binds.push(b[f] || null); }
+  if ('images' in b) { const imgs = Array.isArray(b.images) ? b.images.filter((u) => typeof u === 'string' && u.trim()).slice(0, 8) : []; sets.push('images = ?'); binds.push(imgs.length ? JSON.stringify(imgs) : null); }
+  if ('video' in b) { sets.push('video_url = ?'); binds.push((typeof b.video === 'string' ? b.video : '').trim() || null); }
   if ('age_min' in b || 'age_max' in b) {
     const amin = 'age_min' in b ? parseAge(b.age_min) : p.age_min;
     const amax = 'age_max' in b ? parseAge(b.age_max) : p.age_max;

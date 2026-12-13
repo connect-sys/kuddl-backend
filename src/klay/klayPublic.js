@@ -154,7 +154,7 @@ export async function programmePage(request, env, citySlug, centreSlug, progSlug
   const progs = await programmesFor(env, [centre.id]);
   const prog = progs.find((p) => p.slug === progSlug);
   if (!prog) return fail('Club not found', 404);
-  const row = await first(env, 'SELECT coach_id, what_to_bring, format_note FROM klay_programmes WHERE id = ?', prog.id);
+  const row = await first(env, 'SELECT coach_id, what_to_bring, format_note, images, video_url FROM klay_programmes WHERE id = ?', prog.id);
   // The coach card shows only a verified coach (name & qualifications come from onboarding).
   const coach = row?.coach_id
     ? await first(env, "SELECT id, name, qualifications, quote, rating FROM klay_coaches WHERE id = ? AND status = 'verified'", row.coach_id)
@@ -163,7 +163,7 @@ export async function programmePage(request, env, citySlug, centreSlug, progSlug
   return ok({
     city: { id: city.id, slug: city.slug, name: city.name },
     centre: shapeCentre(centre, progs, city.slug),
-    programme: { ...prog, what_to_bring: row?.what_to_bring || '', format_note: row?.format_note || '' },
+    programme: { ...prog, what_to_bring: row?.what_to_bring || '', format_note: row?.format_note || '', images: parseJson(row?.images, []), video: row?.video_url || null },
     coach: coach ? { ...coach, initials: coach.name.split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase() } : null,
     plans,
     also_here: progs.filter((p) => p.id !== prog.id).map((p) => ({ slug: p.slug, name: p.name, schedule_label: p.batches[0]?.days_label || '', tagline: p.club.tagline, color: p.club.color })),
