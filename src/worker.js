@@ -10,6 +10,7 @@ import { extractServiceExtras } from './utils/helpers.js';
 import * as authController from './controllers/authController.js';
 import * as adminController from './controllers/adminController.js';
 import * as adminPartnerManagementController from './controllers/adminPartnerManagementController.js';
+import * as pendingChangesController from './controllers/pendingChangesController.js';
 import * as addProviderCoordinatesController from './controllers/addProviderCoordinatesController.js';
 import * as addPartnerPrdColumnsController from './controllers/addPartnerPrdColumnsController.js';
 import * as otpController from './controllers/otpController.js';
@@ -1261,12 +1262,50 @@ router.put('/api/partner/profile', async (request, env) => {
       }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
     }
 
-    const setClause = Object.keys(mappedUpdates).map(k => `${k} = ?`).join(', ');
-    const values = [...Object.values(mappedUpdates), new Date().toISOString(), authedUser.id];
+    // ── Admin-approval gate for customer-facing profile edits ──
+    // A partner's edits to display fields are parked for admin review; the live
+    // providers row keeps its last-approved values until an admin approves.
+    // Operational fields (banking, verification, availability, contact, geo)
+    // apply immediately. Admin edits bypass the queue entirely.
+    const PUBLIC_PROFILE_COLS = new Set([
+      'name', 'business_name', 'bio', 'qualifications', 'languages',
+      'service_categories', 'specific_services', 'age_groups', 'service_types',
+      'city', 'area', 'address', 'experience_years', 'cancellation_policy',
+      'venue_address', 'profile_picture', 'profile_image_url',
+    ]);
 
-    await env.KUDDL_DB.prepare(`
-      UPDATE providers SET ${setClause}, updated_at = ? WHERE id = ?
-    `).bind(...values).run();
+    const isPartnerEdit = authedUser.role !== 'admin';
+    const publicUpdates = {};
+    const operationalUpdates = {};
+    for (const [k, v] of Object.entries(mappedUpdates)) {
+      if (isPartnerEdit && PUBLIC_PROFILE_COLS.has(k)) publicUpdates[k] = v;
+      else operationalUpdates[k] = v;
+    }
+
+    // Apply operational (non-gated) fields right away.
+    if (Object.keys(operationalUpdates).length > 0) {
+      const setClause = Object.keys(operationalUpdates).map(k => `${k} = ?`).join(', ');
+      const values = [...Object.values(operationalUpdates), new Date().toISOString(), authedUser.id];
+      await env.KUDDL_DB.prepare(`
+        UPDATE providers SET ${setClause}, updated_at = ? WHERE id = ?
+      `).bind(...values).run();
+    }
+
+    // Park customer-facing fields for admin approval (live profile unchanged).
+    let pendingChangeId = null;
+    if (Object.keys(publicUpdates).length > 0) {
+      try {
+        pendingChangeId = await pendingChangesController.enqueuePendingChange(env, {
+          entityType: 'provider_profile',
+          entityId: null,
+          providerId: authedUser.id,
+          payload: publicUpdates,
+          summary: `Profile details (${Object.keys(publicUpdates).join(', ')})`,
+        });
+      } catch (e) {
+        console.error('⚠️ Failed to enqueue profile change for approval:', e?.message);
+      }
+    }
 
     // Also sync availability data to proper availability tables
     try {
@@ -1404,7 +1443,11 @@ router.put('/api/partner/profile', async (request, env) => {
 
     return addCorsHeaders(new Response(JSON.stringify({
       success: true,
-      message: 'Profile updated successfully'
+      message: pendingChangeId
+        ? 'Your changes were submitted for admin approval and will go live once approved.'
+        : 'Profile updated successfully',
+      pendingApproval: !!pendingChangeId,
+      pendingChangeId,
     }), { headers: { 'Content-Type': 'application/json' } }));
 
     // Update categories with new data
@@ -2398,6 +2441,16 @@ router.post('/api/admin/migrate/homepage-rails-table', (request, env) => homepag
 router.get('/api/admin/migrate/review-status-column', (request, env) => reviewModerationController.ensureReviewStatusColumn(request, env));
 router.post('/api/admin/migrate/review-status-column', (request, env) => reviewModerationController.ensureReviewStatusColumn(request, env));
 router.post('/api/admin/reviews/:id/approve', (request, env) => reviewModerationController.approveReview(request, env));
+
+// ── Partner-update approval queue ──
+// Every customer-facing partner edit is parked for admin review here.
+router.get('/api/admin/migrate/pending-changes', (request, env) => pendingChangesController.ensurePendingChangesTable(request, env));
+router.post('/api/admin/migrate/pending-changes', (request, env) => pendingChangesController.ensurePendingChangesTable(request, env));
+router.get('/api/admin/pending-changes', (request, env) => pendingChangesController.listPendingChanges(request, env));
+router.get('/api/admin/pending-changes/count', (request, env) => pendingChangesController.pendingChangesCount(request, env));
+router.post('/api/admin/pending-changes/:id/approve', (request, env) => pendingChangesController.approvePendingChange(request, env));
+router.post('/api/admin/pending-changes/:id/reject', (request, env) => pendingChangesController.rejectPendingChange(request, env));
+router.get('/api/partner/pending-changes', (request, env) => pendingChangesController.myPendingChanges(request, env));
 
 // Fix categories table schema
 router.post('/api/admin/fix-categories-schema', async (request, env) => {
@@ -5841,44 +5894,53 @@ router.post('/api/services/:serviceId/upload-image', async (request, env) => {
     // Generate public URL
     const publicUrl = `${env.R2_PUBLIC_URL}/${r2Key}`;
 
-    // Update service with image URL
+    // ── Admin-approval gate: do NOT touch the live listing's images. ──
+    // The file is uploaded to R2, but the proposed image set is parked for admin
+    // review. Customers keep seeing the approved images until an admin approves.
+    // Accumulate onto any still-pending image change so multiple uploads stack
+    // into one reviewable set rather than superseding each other.
+    await pendingChangesController.ensurePendingChangesSchema(env);
+    const pendingImg = await env.KUDDL_DB.prepare(
+      "SELECT payload_json FROM pending_changes WHERE provider_id = ? AND entity_type = 'service_image' AND entity_id = ? AND status = 'pending' ORDER BY submitted_at DESC LIMIT 1"
+    ).bind(providerId, serviceId).first();
+
     const currentService = await env.KUDDL_DB.prepare('SELECT image_urls, primary_image_url FROM services WHERE id = ?')
       .bind(serviceId).first();
 
     let imageUrls = [];
-    try {
-      imageUrls = currentService.image_urls ? JSON.parse(currentService.image_urls) : [];
-    } catch (e) {
-      imageUrls = [];
+    let primaryImageUrl = currentService?.primary_image_url || null;
+    if (pendingImg) {
+      try {
+        const pj = JSON.parse(pendingImg.payload_json) || {};
+        imageUrls = JSON.parse(pj.image_urls || '[]');
+        if (!Array.isArray(imageUrls)) imageUrls = [];
+        primaryImageUrl = pj.primary_image_url || primaryImageUrl;
+      } catch (e) { imageUrls = []; }
+    } else {
+      try { imageUrls = currentService?.image_urls ? JSON.parse(currentService.image_urls) : []; } catch (e) { imageUrls = []; }
     }
 
-    // Add new image URL
+    // Add new image URL to the proposed (pending) set.
     imageUrls.push(publicUrl);
+    if (isPrimary || !primaryImageUrl) primaryImageUrl = publicUrl;
 
-    // Set as primary if specified or if it's the first image
-    let primaryImageUrl = currentService.primary_image_url;
-    if (isPrimary || !primaryImageUrl) {
-      primaryImageUrl = publicUrl;
-    }
-
-    // Update database
-    await env.KUDDL_DB.prepare(`
-      UPDATE services 
-      SET image_urls = ?, primary_image_url = ?, updated_at = ?
-      WHERE id = ?
-    `).bind(
-      JSON.stringify(imageUrls),
-      primaryImageUrl,
-      new Date().toISOString(),
-      serviceId
-    ).run();
+    const pendingImageChangeId = await pendingChangesController.enqueuePendingChange(env, {
+      entityType: 'service_image',
+      entityId: serviceId,
+      providerId,
+      payload: { image_urls: JSON.stringify(imageUrls), primary_image_url: primaryImageUrl },
+      summary: `New image/flyer for a listing (${imageUrls.length} image${imageUrls.length === 1 ? '' : 's'} pending)`,
+    });
 
     return addCorsHeaders(new Response(JSON.stringify({
       success: true,
+      pendingApproval: true,
+      message: 'Image uploaded and submitted for admin approval. It will appear on the listing once approved.',
       data: {
         imageUrl: publicUrl,
         isPrimary: publicUrl === primaryImageUrl,
-        allImages: imageUrls
+        allImages: imageUrls,
+        pendingChangeId: pendingImageChangeId,
       }
     }), {
       headers: { 'Content-Type': 'application/json' }

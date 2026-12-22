@@ -46,7 +46,11 @@ export async function getPartnerInfo(request, env) {
     return addCorsHeaders(new Response(JSON.stringify({
       success: true,
       partner
-    }), { headers: { 'Content-Type': 'application/json' } }));
+    }), { headers: {
+      'Content-Type': 'application/json',
+      // Always serve the partner's latest saved values — never a cached copy.
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+    } }));
   } catch (error) {
     console.error('Error fetching partner info:', error);
     return addCorsHeaders(new Response(JSON.stringify({

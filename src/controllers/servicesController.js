@@ -567,6 +567,17 @@ export async function createService(request, env) {
     const primaryImageUrl = primary_image_url || null;
 
 
+    // ── Admin-approval gate for new listings ──
+    // A partner-created listing never goes live directly. If it would publish
+    // ('active'), park it as 'pending_review' so the existing status='active'
+    // catalog reads hide it until an admin approves. Drafts stay drafts. Admin
+    // creates are trusted and keep their requested status.
+    const isAdminCreate = jwtRole === 'admin';
+    const requestedStatus = requestStatus || 'active';
+    const effectiveStatus = (!isAdminCreate && requestedStatus === 'active')
+      ? 'pending_review'
+      : requestedStatus;
+
     // Ensure all values are properly defined with strict validation
     const bindValues = [
       serviceId || `service_${Date.now()}`,
@@ -586,7 +597,7 @@ export async function createService(request, env) {
       imageUrlsJson,
       primaryImageUrl,
       0, // partner_approved: new services start unapproved — partner must approve before customers see them
-      requestStatus || 'active', // Use status from request or default to 'active'
+      effectiveStatus, // partner 'active' -> 'pending_review' (admin-gated); see above
       new Date().toISOString(),
       new Date().toISOString()
     ];
@@ -606,6 +617,23 @@ export async function createService(request, env) {
         status: 500,
         headers: { 'Content-Type': 'application/json' }
       }));
+    }
+
+    // Queue the new listing for admin review so it shows in the Approvals screen.
+    if (effectiveStatus === 'pending_review') {
+      try {
+        const pc = await import('./pendingChangesController.js');
+        await pc.enqueuePendingChange(env, {
+          entityType: 'service',
+          entityId: serviceId,
+          providerId,
+          action: 'create',
+          payload: {},
+          summary: `New listing "${serviceName}" awaiting approval`,
+        });
+      } catch (e) {
+        console.error('⚠️ Failed to enqueue new listing for approval:', e?.message);
+      }
     }
 
     // Structured Bloom pricing (Screen C) — additive: only when the partner
