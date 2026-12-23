@@ -256,7 +256,27 @@ export async function approvePendingChange(request, env) {
       return json({ success: false, message: `Change already ${change.status}` }, 409);
     }
 
-    await applyChange(env, change);
+    // A queued service EDIT is re-run through the real update logic (incl. batch
+    // re-sync) so the approved listing is fully consistent; everything else uses
+    // the generic column apply.
+    if (change.entity_type === 'service' && change.action === 'update' && change.entity_id) {
+      const svc = await env.KUDDL_DB.prepare(
+        'SELECT id, provider_id FROM services WHERE id = ?'
+      ).bind(change.entity_id).first();
+      if (svc) {
+        let payload = {};
+        try { payload = JSON.parse(change.payload_json) || {}; } catch { payload = {}; }
+        const { applyServiceUpdate } = await import('./servicesController.js');
+        await applyServiceUpdate(env, {
+          serviceId: change.entity_id,
+          providerId: change.provider_id,
+          service: svc,
+          updateData: payload,
+        });
+      }
+    } else {
+      await applyChange(env, change);
+    }
 
     // New-listing approval: make the service publicly visible.
     if (change.action === 'create' && change.entity_type === 'service' && change.entity_id) {

@@ -2079,26 +2079,85 @@ export async function updateService(request, env) {
       }), { status: 403, headers: { 'Content-Type': 'application/json' } }));
     }
 
-    // Whitelisted editable columns. Previously this endpoint only set `status`,
-    // which silently dropped every other field the form sent — that's why edits
-    // appeared to "do nothing" in the admin portal.
-    // NOTE: age_group_min / age_group_max / max_children are NOT columns on
-    // `services` — the wizard persists them inside `features` (age_min/age_max)
-    // and reads fall back to that. Listing them here built an UPDATE referencing
-    // non-existent columns, so every edit with an age range failed with
-    // "Failed to update service". Keep this list to real columns only.
-    const editableFields = [
-      'name', 'description', 'category_id', 'subcategory_id',
-      'price', 'price_type', 'duration_minutes',
-      'features', 'available_pincodes',
-      'image_urls', 'primary_image_url',
-      'cancellation_policy', 'service_type_id',
-      'special_requirements', 'status',
-      'partner_approved',
-      // Category money-shape blobs — without these, editing the trial / monthly
-      // plan / makeup / party variants / care fields silently saved nothing.
-      'bloom_pricing', 'adventure_pricing', 'care_pricing',
-    ];
+    // Does this edit carry any customer-facing change?
+    const hasEditable = SERVICE_EDITABLE_FIELDS.some((f) => updateData[f] !== undefined)
+      || updateData.tags !== undefined;
+    if (!hasEditable) {
+      return addCorsHeaders(new Response(JSON.stringify({
+        success: false,
+        message: 'No editable fields provided',
+      }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
+    }
+
+    // ── Admin-approval gate ──
+    // A partner editing an existing listing does NOT change it live. The whole
+    // edit is parked for admin review; the live service (and its batches) keep
+    // their approved values until an admin approves, which re-runs exactly this
+    // update via applyServiceUpdate. Admin edits apply immediately.
+    if (!isAdmin) {
+      const { enqueuePendingChange } = await import('./pendingChangesController.js');
+      const payload = {};
+      for (const f of [...SERVICE_EDITABLE_FIELDS, 'tags', 'subcategory_label']) {
+        if (updateData[f] !== undefined) payload[f] = updateData[f];
+      }
+      const changed = Object.keys(payload).filter((k) => k !== 'subcategory_label');
+      const pendingChangeId = await enqueuePendingChange(env, {
+        entityType: 'service',
+        entityId: serviceId,
+        providerId: service.provider_id || providerId,
+        action: 'update',
+        payload,
+        summary: `Listing edit (${changed.join(', ')})`,
+      });
+      return addCorsHeaders(new Response(JSON.stringify({
+        success: true,
+        pendingApproval: true,
+        pendingChangeId,
+        message: 'Your changes were submitted for admin approval and will go live once approved.',
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    }
+
+    // Admin: apply the edit to the live tables immediately.
+    const updatedService = await applyServiceUpdate(env, {
+      serviceId, providerId, service, updateData,
+    });
+    return addCorsHeaders(new Response(JSON.stringify({
+      success: true,
+      message: 'Service updated successfully',
+      data: updatedService,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  } catch (error) {
+    console.error('Update service error:', error);
+    return addCorsHeaders(new Response(JSON.stringify({
+      success: false,
+      message: 'Failed to update service',
+      error: error.message,
+    }), { status: 500, headers: { 'Content-Type': 'application/json' } }));
+  }
+}
+
+// Customer-facing fields a partner/admin can edit on a service listing.
+const SERVICE_EDITABLE_FIELDS = [
+  'name', 'description', 'category_id', 'subcategory_id',
+  'price', 'price_type', 'duration_minutes',
+  'features', 'available_pincodes',
+  'image_urls', 'primary_image_url',
+  'cancellation_policy', 'service_type_id',
+  'special_requirements', 'status',
+  'partner_approved',
+  // Category money-shape blobs (trial / monthly plan / makeup / party / care).
+  'bloom_pricing', 'adventure_pricing', 'care_pricing',
+];
+
+/**
+ * Apply a service edit to the live tables (services row, tags, batches).
+ * Used for admin edits and when an admin APPROVES a partner's queued edit, so
+ * both paths run the identical mutation (incl. batch re-sync). Returns the
+ * updated service row; throws on failure.
+ */
+export async function applyServiceUpdate(env, { serviceId, providerId, service, updateData }) {
+  try {
+    const editableFields = SERVICE_EDITABLE_FIELDS;
     // Resolve subcategory by id / slug / name (or the human-readable label)
     // so a synthetic id from the wizard still maps to a real subcategory row.
     if (updateData.subcategory_id !== undefined || updateData.subcategory_label) {
@@ -2140,19 +2199,15 @@ export async function updateService(request, env) {
       values.push(value);
     }
 
-    if (updates.length === 0) {
-      return addCorsHeaders(new Response(JSON.stringify({
-        success: false,
-        message: 'No editable fields provided',
-      }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
+    // Only run the column UPDATE when there are real columns to set; a tags-only
+    // or schedule-only edit still proceeds to the tags/batch steps below.
+    if (updates.length > 0) {
+      updates.push('updated_at = CURRENT_TIMESTAMP');
+      values.push(serviceId);
+      await env.KUDDL_DB.prepare(
+        `UPDATE services SET ${updates.join(', ')} WHERE id = ?`
+      ).bind(...values).run();
     }
-
-    updates.push('updated_at = CURRENT_TIMESTAMP');
-    values.push(serviceId);
-
-    await env.KUDDL_DB.prepare(
-      `UPDATE services SET ${updates.join(', ')} WHERE id = ?`
-    ).bind(...values).run();
 
     // Tags (item 9) — kept out of the whitelist above and applied separately,
     // best-effort, so a not-yet-migrated `tags` column can never fail the edit.
@@ -2270,18 +2325,10 @@ export async function updateService(request, env) {
       console.error('⚠️ Service updated but batch re-sync failed:', batchError);
     }
 
-    return addCorsHeaders(new Response(JSON.stringify({
-      success: true,
-      message: 'Service updated successfully',
-      data: updatedService
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    return updatedService;
 
   } catch (error) {
-    console.error('Update service error:', error);
-    return addCorsHeaders(new Response(JSON.stringify({
-      success: false,
-      message: 'Failed to update service',
-      error: error.message
-    }), { status: 500, headers: { 'Content-Type': 'application/json' } }));
+    console.error('applyServiceUpdate error:', error);
+    throw error;
   }
 }
