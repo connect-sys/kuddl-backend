@@ -42,7 +42,8 @@ export async function requireAdmin(request, env) {
 // Login endpoint
 export async function login(request, env) {
   try {
-    const { email, password } = await request.json();
+    const { email: rawEmail, password } = await request.json();
+    const email = String(rawEmail || '').trim().toLowerCase();
     console.log('Login attempt for email:', email);
 
     if (!email || !password) {

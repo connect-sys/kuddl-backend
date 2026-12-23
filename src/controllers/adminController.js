@@ -25,7 +25,7 @@ export async function checkEmailAvailability(request, env) {
     }
 
     const existingProvider = await env.KUDDL_DB.prepare('SELECT id FROM providers WHERE email = ?')
-      .bind(email).first();
+      .bind(String(email).trim().toLowerCase()).first();
 
     return addCorsHeaders(new Response(JSON.stringify({
       success: true,
@@ -820,7 +820,7 @@ export async function createPartner(request, env) {
 
     // Accept both the rich CompleteProfileModal shape and the minimal name/email/phone form.
     const fullName = (body.fullName || body.name || '').toString().trim();
-    const email    = (body.email || '').toString().trim();
+    const email    = (body.email || '').toString().trim().toLowerCase();
     const phone    = (body.phone || '').toString().trim();
     if (!fullName) return addCorsHeaders(new Response(JSON.stringify({ success: false, message: 'Name is required' }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -957,7 +957,7 @@ export async function partnerSignup(request, env) {
 
     // Extract basic data
     const name = formData.get('name');
-    const email = formData.get('email');
+    const email = String(formData.get('email') || '').trim().toLowerCase();
     const phone = formData.get('phone');
     const password = formData.get('password');
     const businessName = formData.get('businessName');

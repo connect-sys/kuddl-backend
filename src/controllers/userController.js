@@ -11,7 +11,8 @@ import { generateId } from '../utils/helpers.js';
 // Register user
 export async function register(request, env) {
   try {
-    const { email, phone, password, firstName, lastName, role = 'customer', selectedCategories } = await request.json();
+    const { email: rawEmail, phone, password, firstName, lastName, role = 'customer', selectedCategories } = await request.json();
+    const email = String(rawEmail || '').trim().toLowerCase();
     
     if (!email || !phone || !password || !firstName || !lastName) {
       return addCorsHeaders(new Response(JSON.stringify({
@@ -147,7 +148,8 @@ export async function register(request, env) {
 // Login user
 export async function login(request, env) {
   try {
-    const { email, password } = await request.json();
+    const { email: rawEmail, password } = await request.json();
+    const email = String(rawEmail || '').trim().toLowerCase();
     
     if (!email || !password) {
       return addCorsHeaders(new Response(JSON.stringify({

@@ -29,7 +29,8 @@ export class GoogleAuthController {
   async handleGoogleAuth(request) {
     try {
       const body = await request.json();
-      const { googleId, email, name, firstName, lastName, profilePicture } = body;
+      const { googleId, email: rawEmail, name, firstName, lastName, profilePicture } = body;
+      const email = String(rawEmail || '').trim().toLowerCase();
 
       if (!email) {
         return json({ success: false, message: 'email is required' }, 400);
